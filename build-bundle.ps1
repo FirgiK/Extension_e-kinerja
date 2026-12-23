@@ -13,7 +13,7 @@ if (-not (Test-Path $distDir)) {
   New-Item -ItemType Directory -Path $distDir | Out-Null
 }
 
-$zipName = "ekinerja-bukti-dukung-v$version.zip"
+$zipName = "Extension_e-kinerja-v$version.zip"
 $zipPath = Join-Path $distDir $zipName
 if (Test-Path $zipPath) {
   Remove-Item $zipPath -Force
