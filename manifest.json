@@ -1,0 +1,23 @@
+{
+  "manifest_version": 3,
+  "name": "Isi Laporan Penilaian e-Kinerja",
+  "version": "0.2.0",
+  "description": "Otomatis isi Nama Bukti Dukung (dari Rencana Hasil Kerja) dan Link Folder Google Drive di e-Kinerja BKN.",
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Isi Bukti Dukung e-Kinerja"
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "storage"
+  ],
+  "host_permissions": [
+    "https://kinerja.bkn.go.id/*",
+    "https://script.google.com/*",
+    "https://script.googleusercontent.com/*"
+  ]
+}
