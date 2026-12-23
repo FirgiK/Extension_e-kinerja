@@ -1,6 +1,7 @@
 ExtLogger.attachGlobalHandlers('popup');
 
 const RESTRICTED_URL_RE = /^(chrome|edge|about|chrome-extension|devtools|view-source):/i;
+const CANNOT_ACCESS_RE = /Cannot access|ExtensionsSettings|chrome:\/\/|edge:\/\//i;
 
 const STOPWORDS = new Set([
   'terlaksananya', 'teraksananya', 'tersedianya', 'tersusunnya', 'tercapainya',
@@ -27,28 +28,29 @@ const logOutputEl = document.getElementById('logOutput');
 const state = {
   months: [],
   selectedMonthId: '',
-  driveFolders: [], // [{ id, name, judul, link }]
+  driveFolders: [],
   tableFound: false,
   openModal: false,
-  ekinerjaRows: [], // hasil scan dari content.js
+  restrictedTab: false,
+  ekinerjaRows: [],
   activeFrameId: 0,
   activeTabId: null,
-  savedFolderMap: {}, // key -> folderId
-  savedTitleMap: {},  // key -> custom judul
+  savedFolderMap: {},
+  savedTitleMap: {},
   done: {},
   busy: false
 };
 
 function setStatus(message, kind = 'info') {
-  statusEl.textContent = message;
+  statusEl.textContent = message || '';
   statusEl.className = kind === 'error' ? 'error' : kind === 'success' ? 'success' : '';
 }
 
 function setBusy(isBusy) {
   state.busy = isBusy;
-  fillAllBtn.disabled = isBusy;
   scanBtn.disabled = isBusy;
   reloadDriveBtn.disabled = isBusy;
+  fillAllBtn.disabled = isBusy || !state.tableFound || state.ekinerjaRows.length === 0;
   monthSelectEl.disabled = isBusy || state.months.length === 0;
   for (const btn of listEl.querySelectorAll('button')) {
     btn.disabled = isBusy;
@@ -107,7 +109,6 @@ function computeSimilarity(rhkText, folderName) {
     if (setB.has(tok)) {
       matchedWeight += w;
     } else {
-      // Partial prefix match untuk singkatan atau kata berimbuhan
       for (const bTok of setB) {
         if (tok.length >= 5 && bTok.length >= 5 && (tok.startsWith(bTok) || bTok.startsWith(tok))) {
           matchedWeight += w * 0.8;
@@ -146,7 +147,6 @@ function resolveBestFolderForRow(row) {
     return savedId;
   }
 
-  // Jika di halaman e-Kinerja sudah terpasang link folder Drive yang ada di bulan ini, pakai sebagai referensi
   for (const asp of row.aspects || []) {
     for (const item of asp.existingItems || []) {
       const existingDriveId = extractDriveId(item.href);
@@ -207,14 +207,14 @@ async function fetchDriveData({ monthId = '' } = {}) {
   if (!sourceUrl) {
     state.months = [];
     state.driveFolders = [];
-    driveBadgeEl.textContent = 'Atur Drive dulu';
+    driveBadgeEl.textContent = 'Atur Drive';
     driveBadgeEl.className = 'badge warn';
     settingsPanelEl.open = true;
     renderMonthSelect();
     return;
   }
 
-  driveBadgeEl.textContent = 'Memuat Drive...';
+  driveBadgeEl.textContent = 'Memuat...';
   driveBadgeEl.className = 'badge';
 
   const reqUrl = monthId
@@ -231,12 +231,11 @@ async function fetchDriveData({ monthId = '' } = {}) {
   }
   const payload = await res.json();
 
-  // Dukungan format JSON array lama [{ judul, link }]
   if (Array.isArray(payload)) {
     state.months = [];
     state.selectedMonthId = 'flat';
     state.driveFolders = normalizeFolderList(payload);
-    driveBadgeEl.textContent = `${state.driveFolders.length} link siap`;
+    driveBadgeEl.textContent = `${state.driveFolders.length} folder`;
     driveBadgeEl.className = 'badge ok';
     renderMonthSelect();
     return;
@@ -267,7 +266,7 @@ async function fetchDriveData({ monthId = '' } = {}) {
   state.driveFolders = normalizeFolderList(payload.folders || []);
   renderMonthSelect();
 
-  driveBadgeEl.textContent = `${state.driveFolders.length} folder bukti`;
+  driveBadgeEl.textContent = `${state.driveFolders.length} folder`;
   driveBadgeEl.className = state.driveFolders.length > 0 ? 'badge ok' : 'badge warn';
 }
 
@@ -276,9 +275,7 @@ function renderMonthSelect() {
   if (state.months.length === 0) {
     const opt = document.createElement('option');
     opt.value = '';
-    opt.textContent = state.driveFolders.length > 0
-      ? 'Daftar langsung (tanpa subfolder bulan)'
-      : '-- Belum ada folder bulan --';
+    opt.textContent = state.driveFolders.length > 0 ? 'Semua folder' : '-- Belum dimuat --';
     monthSelectEl.append(opt);
     monthSelectEl.disabled = true;
     return;
@@ -295,27 +292,35 @@ function renderMonthSelect() {
 }
 
 async function scanActiveTab() {
+  state.tableFound = false;
+  state.openModal = false;
+  state.restrictedTab = false;
+  state.ekinerjaRows = [];
+  openModalBannerEl.style.display = 'none';
+
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (!tab || !tab.id) {
-    state.tableFound = false;
-    state.openModal = false;
-    state.ekinerjaRows = [];
-    return;
-  }
+  if (!tab || !tab.id) return;
 
   state.activeTabId = tab.id;
 
   if (tab.url && RESTRICTED_URL_RE.test(tab.url)) {
-    state.tableFound = false;
-    state.openModal = false;
-    state.ekinerjaRows = [];
+    state.restrictedTab = true;
     return;
   }
 
-  const injections = await chrome.scripting.executeScript({
-    target: { tabId: tab.id, allFrames: true },
-    files: ['logger.js', 'content.js']
-  });
+  let injections;
+  try {
+    injections = await chrome.scripting.executeScript({
+      target: { tabId: tab.id, allFrames: true },
+      files: ['logger.js', 'content.js']
+    });
+  } catch (err) {
+    if (CANNOT_ACCESS_RE.test(err?.message || '')) {
+      state.restrictedTab = true;
+      return;
+    }
+    throw err;
+  }
 
   let bestScan = null;
   let bestFrameId = 0;
@@ -334,7 +339,7 @@ async function scanActiveTab() {
         bestFrameId = frameId;
       }
     } catch {
-      // Abaikan frame cross-origin yang tidak dapat menerima pesan
+      // Abaikan frame cross-origin
     }
   }
 
@@ -358,9 +363,9 @@ function summarizeRowBukti(row) {
 
 function renderList() {
   listEl.innerHTML = '';
+  fillAllBtn.disabled = state.busy || !state.tableFound || state.ekinerjaRows.length === 0;
 
   if (state.tableFound && state.ekinerjaRows.length > 0) {
-    fillAllBtn.style.display = '';
     for (const row of state.ekinerjaRows) {
       const rowKey = getRowStorageKey(row);
       const selectedFolderId = resolveBestFolderForRow(row);
@@ -375,11 +380,11 @@ function renderList() {
       const card = document.createElement('div');
       card.className = 'card' + (isDone ? ' done' : '');
 
-      const top = document.createElement('div');
-      top.className = 'card-top';
+      const head = document.createElement('div');
+      head.className = 'card-head';
 
       const meta = document.createElement('div');
-      meta.className = 'card-title-meta';
+      meta.className = 'card-meta';
 
       const numBadge = document.createElement('span');
       numBadge.className = 'badge';
@@ -387,19 +392,18 @@ function renderList() {
 
       const statusBadge = document.createElement('span');
       statusBadge.className = 'badge ' + (filled === total && total > 0 ? 'ok' : filled > 0 ? 'warn' : '');
-      statusBadge.textContent = `${filled}/${total} kotak terisi`;
+      statusBadge.textContent = `${filled}/${total}`;
+      statusBadge.title = `${filled} dari ${total} kotak Bukti Dukung sudah terisi`;
 
       meta.append(numBadge, statusBadge);
-      top.append(meta);
 
-      // Input Nama Bukti Dukung (otomatis dari RENCANA HASIL KERJA)
-      const namaWrap = document.createElement('div');
-      const namaLbl = document.createElement('div');
-      namaLbl.className = 'field-label';
-      namaLbl.textContent = 'Nama Bukti Dukung (dari Rencana Hasil Kerja):';
+      const btns = document.createElement('div');
+      btns.className = 'card-btns';
+
       const namaInput = document.createElement('input');
       namaInput.type = 'text';
       namaInput.value = judulValue;
+      namaInput.placeholder = 'Nama Bukti Dukung';
       namaInput.onchange = async () => {
         const val = namaInput.value.trim();
         if (!val || val === row.rencanaHasilKerja) {
@@ -409,20 +413,13 @@ function renderList() {
         }
         await chrome.storage.local.set({ savedTitleMap: state.savedTitleMap });
       };
-      namaWrap.append(namaLbl, namaInput);
 
-      // Dropdown Folder Bukti Google Drive
-      const folderWrap = document.createElement('div');
-      const folderLbl = document.createElement('div');
-      folderLbl.className = 'field-label';
-      folderLbl.textContent = 'Folder Bukti Google Drive:';
       const folderSelect = document.createElement('select');
-
       const emptyOpt = document.createElement('option');
       emptyOpt.value = '';
       emptyOpt.textContent = state.driveFolders.length > 0
-        ? '-- Pilih folder bukti dari Drive --'
-        : '-- Muat folder Google Drive dulu --';
+        ? '-- Pilih folder Drive --'
+        : '-- Drive belum dimuat --';
       folderSelect.append(emptyOpt);
 
       for (const f of state.driveFolders) {
@@ -433,20 +430,10 @@ function renderList() {
         folderSelect.append(opt);
       }
 
-      const bottom = document.createElement('div');
-      bottom.className = 'card-actions';
-
-      const preview = document.createElement('div');
-      preview.className = 'link-preview';
-      preview.textContent = selectedFolder ? selectedFolder.link : 'Belum ada folder Drive dipilih';
-      preview.title = selectedFolder ? selectedFolder.link : '';
-
-      const btnGroup = document.createElement('div');
-      btnGroup.className = 'btn-group';
-
       const copyBtn = document.createElement('button');
       copyBtn.type = 'button';
-      copyBtn.textContent = 'Salin Link';
+      copyBtn.className = 'sm';
+      copyBtn.textContent = 'Salin';
       copyBtn.disabled = !selectedFolder;
       copyBtn.onclick = async () => {
         const curFolder = state.driveFolders.find((f) => f.id === folderSelect.value);
@@ -457,12 +444,12 @@ function renderList() {
 
       const fillBtn = document.createElement('button');
       fillBtn.type = 'button';
-      fillBtn.className = 'primary';
-      fillBtn.textContent = state.openModal ? 'Isi Kotak' : 'Isi';
+      fillBtn.className = 'sm primary';
+      fillBtn.textContent = 'Isi';
       fillBtn.onclick = async () => {
         const curFolder = state.driveFolders.find((f) => f.id === folderSelect.value);
         if (!curFolder) {
-          setStatus(`Pilih folder Drive dulu untuk baris #${row.no}.`, 'error');
+          setStatus(`Pilih folder Drive untuk baris #${row.no}.`, 'error');
           return;
         }
         const judulToUse = namaInput.value.trim() || row.rencanaHasilKerja;
@@ -481,88 +468,74 @@ function renderList() {
           delete state.savedFolderMap[rowKey];
         }
         await chrome.storage.local.set({ savedFolderMap: state.savedFolderMap });
-        const cur = state.driveFolders.find((f) => f.id === val);
-        preview.textContent = cur ? cur.link : 'Belum ada folder Drive dipilih';
-        preview.title = cur ? cur.link : '';
-        copyBtn.disabled = !cur;
+        copyBtn.disabled = !state.driveFolders.some((f) => f.id === val);
       };
 
-      folderWrap.append(folderLbl, folderSelect);
-      btnGroup.append(copyBtn, fillBtn);
-      bottom.append(preview, btnGroup);
-
-      card.append(top, namaWrap, folderWrap, bottom);
+      btns.append(copyBtn, fillBtn);
+      head.append(meta, btns);
+      card.append(head, namaInput, folderSelect);
       listEl.append(card);
     }
     return;
   }
 
-  // Fallback jika sedang tidak membuka halaman tabel HASIL KERJA e-Kinerja
-  fillAllBtn.style.display = 'none';
-
   if (state.driveFolders.length === 0) {
     const empty = document.createElement('div');
     empty.className = 'empty-state';
-    empty.textContent =
-      'Tabel HASIL KERJA e-Kinerja belum terdeteksi di tab aktif, dan folder Google Drive belum dimuat. Buka tab Penilaian e-Kinerja atau atur koneksi Google Drive di bawah.';
+    empty.textContent = sourceInput.value
+      ? 'Buka halaman Penilaian e-Kinerja lalu klik Baca Tabel.'
+      : 'Isi Pengaturan Drive di bawah terlebih dahulu.';
     listEl.append(empty);
     return;
   }
-
-  const info = document.createElement('div');
-  info.className = 'empty-state';
-  info.textContent =
-    'Tabel HASIL KERJA tidak ditemukan di tab ini. Menampilkan daftar folder bukti dari Google Drive (bisa Salin Link atau Isi ke kotak yang sedang terbuka):';
-  listEl.append(info);
 
   for (const folder of state.driveFolders) {
     const card = document.createElement('div');
     card.className = 'card';
 
-    const title = document.createElement('div');
-    title.style.fontSize = '13px';
+    const head = document.createElement('div');
+    head.className = 'card-head';
+
+    const title = document.createElement('span');
     title.style.fontWeight = '600';
+    title.style.overflow = 'hidden';
+    title.style.textOverflow = 'ellipsis';
+    title.style.whiteSpace = 'nowrap';
+    title.title = folder.name;
     title.textContent = folder.name;
 
-    const bottom = document.createElement('div');
-    bottom.className = 'card-actions';
-
-    const preview = document.createElement('div');
-    preview.className = 'link-preview';
-    preview.textContent = folder.link;
-    preview.title = folder.link;
-
-    const btnGroup = document.createElement('div');
-    btnGroup.className = 'btn-group';
+    const btns = document.createElement('div');
+    btns.className = 'card-btns';
 
     const copyBtn = document.createElement('button');
     copyBtn.type = 'button';
-    copyBtn.textContent = 'Salin Link';
+    copyBtn.className = 'sm';
+    copyBtn.textContent = 'Salin';
     copyBtn.onclick = async () => {
       await navigator.clipboard.writeText(folder.link);
-      setStatus(`Link "${folder.name}" disalin ke clipboard.`, 'success');
+      setStatus(`Link "${folder.name}" disalin.`, 'success');
     };
 
     const fillBtn = document.createElement('button');
     fillBtn.type = 'button';
-    fillBtn.className = 'primary';
-    fillBtn.textContent = 'Isi Kotak';
+    fillBtn.className = 'sm primary';
+    fillBtn.textContent = 'Isi';
     fillBtn.onclick = () => fillCurrentlyOpenModal(folder.name, folder.link, `drive::${folder.id}`);
 
-    btnGroup.append(copyBtn, fillBtn);
-    bottom.append(preview, btnGroup);
-    card.append(title, bottom);
+    btns.append(copyBtn, fillBtn);
+    head.append(title, btns);
+    card.append(head);
     listEl.append(card);
   }
 }
 
 async function fillCurrentlyOpenModal(judul, link, doneKey) {
-  if (!state.activeTabId) {
-    setStatus('Tab aktif tidak ditemukan.', 'error');
+  if (!state.activeTabId || state.restrictedTab) {
+    setStatus('Buka tab e-Kinerja terlebih dahulu.', 'error');
     return;
   }
   setBusy(true);
-  setStatus('Mengisi kotak Bukti Dukung yang sedang terbuka...');
+  setStatus('Mengisi kotak Bukti Dukung...');
   try {
     const reply = await chrome.tabs.sendMessage(
       state.activeTabId,
@@ -578,21 +551,15 @@ async function fillCurrentlyOpenModal(judul, link, doneKey) {
     if (reply && reply.ok) {
       state.done[doneKey] = true;
       await chrome.storage.local.set({ done: state.done });
-      setStatus(
-        reply.submitted
-          ? 'Kotak Bukti Dukung berhasil diisi dan disimpan (OK).'
-          : 'Kotak terisi. Silakan cek lalu klik OK.',
-        'success'
-      );
+      setStatus(reply.submitted ? 'Berhasil diisi & disimpan.' : 'Terisi. Cek lalu klik OK.', 'success');
       await scanActiveTab();
       renderList();
     } else {
-      const msg = reply?.message || 'Kotak Bukti Dukung tidak ditemukan di layar.';
-      setStatus(msg, 'error');
+      setStatus(reply?.message || 'Kotak Bukti Dukung belum terbuka.', 'error');
       await ExtLogger.warn('popup', 'Gagal isi kotak terbuka', reply);
     }
   } catch (err) {
-    setStatus(`Gagal mengisi kotak: ${err.message}`, 'error');
+    setStatus(`Gagal: ${err.message}`, 'error');
     await ExtLogger.error('popup', 'Exception saat isi kotak terbuka', err);
   } finally {
     setBusy(false);
@@ -601,13 +568,13 @@ async function fillCurrentlyOpenModal(judul, link, doneKey) {
 }
 
 async function fillSingleRhkRow(row, judul, folder, rowKey, silentScanAfter = false) {
-  if (!state.activeTabId) {
-    setStatus('Tab aktif tidak ditemukan.', 'error');
+  if (!state.activeTabId || state.restrictedTab) {
+    setStatus('Buka tab e-Kinerja terlebih dahulu.', 'error');
     return false;
   }
 
   setBusy(true);
-  setStatus(`Mengisi baris #${row.no} (${folder.name})...`);
+  setStatus(`Mengisi baris #${row.no}...`);
   try {
     const reply = await chrome.tabs.sendMessage(
       state.activeTabId,
@@ -630,21 +597,15 @@ async function fillSingleRhkRow(row, judul, folder, rowKey, silentScanAfter = fa
       }
       await ExtLogger.info('popup', `Berhasil isi baris #${row.no}`, {
         filledCount: reply.filledCount,
-        alreadyMatchedCount: reply.alreadyMatchedCount,
-        skippedCount: reply.skippedCount
+        alreadyMatchedCount: reply.alreadyMatchedCount
       });
 
       if (reply.partialManual) {
-        setStatus(`Baris #${row.no}: kotak sudah diisi. Silakan cek di layar lalu klik OK.`, 'success');
+        setStatus(`Baris #${row.no} terisi. Cek lalu klik OK.`, 'success');
       } else if (reply.filledCount === 0 && reply.alreadyMatchedCount > 0) {
-        setStatus(`Baris #${row.no}: semua kotak (${reply.alreadyMatchedCount}) sudah berisi data yang sama.`, 'success');
+        setStatus(`Baris #${row.no} sudah sesuai (${reply.alreadyMatchedCount} kotak).`, 'success');
       } else {
-        setStatus(
-          `Baris #${row.no} selesai: ${reply.filledCount} kotak diisi` +
-            (reply.alreadyMatchedCount ? `, ${reply.alreadyMatchedCount} sudah sesuai` : '') +
-            '.',
-          'success'
-        );
+        setStatus(`Baris #${row.no} selesai (${reply.filledCount} kotak diisi).`, 'success');
       }
 
       if (!silentScanAfter) {
@@ -654,8 +615,7 @@ async function fillSingleRhkRow(row, judul, folder, rowKey, silentScanAfter = fa
       return true;
     }
 
-    const errMsg = reply?.message || reply?.error || 'Gagal mengisi baris ini.';
-    setStatus(`Baris #${row.no}: ${errMsg}`, 'error');
+    setStatus(`Baris #${row.no}: ${reply?.message || reply?.error || 'Gagal'}`, 'error');
     await ExtLogger.warn('popup', `Gagal isi baris #${row.no}`, reply);
     return false;
   } catch (err) {
@@ -674,7 +634,7 @@ fillAllBtn.onclick = async () => {
   if (!state.tableFound || state.ekinerjaRows.length === 0) return;
 
   if (!autoSubmitEl.checked) {
-    setStatus('Centang "Klik tombol OK otomatis" terlebih dahulu untuk mengisi semua baris sekaligus.', 'error');
+    setStatus('Centang "Auto OK" untuk mengisi semua sekaligus.', 'error');
     return;
   }
 
@@ -691,7 +651,7 @@ fillAllBtn.onclick = async () => {
   }
 
   if (queue.length === 0) {
-    setStatus('Belum ada baris yang dipasangkan dengan folder Google Drive.', 'error');
+    setStatus('Belum ada baris yang punya pasangan folder Drive.', 'error');
     return;
   }
 
@@ -711,7 +671,7 @@ fillAllBtn.onclick = async () => {
     }
     await scanActiveTab();
     renderList();
-    setStatus(`Selesai! ${successRows} baris Rencana Hasil Kerja berhasil diproses.`, 'success');
+    setStatus(`Selesai (${successRows} baris diproses).`, 'success');
   } finally {
     setBusy(false);
     await renderLogs();
@@ -722,13 +682,13 @@ monthSelectEl.onchange = async () => {
   const monthId = monthSelectEl.value;
   if (!monthId) return;
   setBusy(true);
-  setStatus('Memuat folder bukti untuk bulan yang dipilih...');
+  setStatus('Memuat folder...');
   try {
     await fetchDriveData({ monthId });
     renderList();
-    setStatus(`Folder bulan dimuat (${state.driveFolders.length} folder bukti).`, 'success');
+    setStatus(`${state.driveFolders.length} folder bukti dimuat.`, 'success');
   } catch (err) {
-    setStatus(`Gagal memuat bulan: ${err.message}`, 'error');
+    setStatus(`Gagal: ${err.message}`, 'error');
     await ExtLogger.error('popup', 'Gagal ganti bulan Drive', err);
   } finally {
     setBusy(false);
@@ -737,14 +697,19 @@ monthSelectEl.onchange = async () => {
 };
 
 reloadDriveBtn.onclick = async () => {
+  if (!sourceInput.value.trim()) {
+    settingsPanelEl.open = true;
+    setStatus('Isi URL Apps Script terlebih dahulu.', 'error');
+    return;
+  }
   setBusy(true);
-  setStatus('Memuat ulang folder Google Drive...');
+  setStatus('Memuat ulang Drive...');
   try {
     await fetchDriveData({ monthId: state.selectedMonthId });
     renderList();
-    setStatus(`Drive dimuat ulang (${state.driveFolders.length} folder bukti).`, 'success');
+    setStatus(`Drive dimuat (${state.driveFolders.length} folder).`, 'success');
   } catch (err) {
-    setStatus(`Gagal memuat Drive: ${err.message}`, 'error');
+    setStatus(`Gagal: ${err.message}`, 'error');
     await ExtLogger.error('popup', 'Gagal muat ulang Drive', err);
   } finally {
     setBusy(false);
@@ -754,16 +719,17 @@ reloadDriveBtn.onclick = async () => {
 
 scanBtn.onclick = async () => {
   setBusy(true);
-  setStatus('Membaca tabel HASIL KERJA di halaman e-Kinerja...');
+  setStatus('');
   try {
     await scanActiveTab();
     renderList();
-    setStatus(
-      state.tableFound
-        ? `Terbaca ${state.ekinerjaRows.length} baris Rencana Hasil Kerja.`
-        : 'Tabel HASIL KERJA tidak ditemukan di tab aktif.',
-      state.tableFound ? 'success' : 'error'
-    );
+    if (state.restrictedTab) {
+      setStatus('Buka tab halaman e-Kinerja terlebih dahulu.', 'error');
+    } else if (state.tableFound) {
+      setStatus(`${state.ekinerjaRows.length} baris Rencana Hasil Kerja terbaca.`, 'success');
+    } else {
+      setStatus('Tabel HASIL KERJA tidak ditemukan di tab ini.', 'error');
+    }
   } catch (err) {
     setStatus(`Gagal membaca halaman: ${err.message}`, 'error');
     await ExtLogger.error('popup', 'Gagal scan halaman e-Kinerja', err);
@@ -793,13 +759,13 @@ document.getElementById('saveSource').onclick = async () => {
         return;
       }
     } catch {
-      setStatus('Format URL Web App Apps Script tidak valid.', 'error');
+      setStatus('Format URL tidak valid.', 'error');
       return;
     }
   }
 
   setBusy(true);
-  setStatus('Menyimpan pengaturan & menghubungkan ke Google Drive...');
+  setStatus('Menghubungkan Drive...');
   try {
     await chrome.storage.local.set({
       sourceUrl: url,
@@ -811,19 +777,15 @@ document.getElementById('saveSource').onclick = async () => {
     renderList();
     if (url) {
       settingsPanelEl.open = false;
-      setStatus(`Terhubung ke Drive (${state.driveFolders.length} folder bukti).`, 'success');
+      setStatus(`Terhubung (${state.driveFolders.length} folder).`, 'success');
     } else {
       setStatus('Pengaturan dikosongkan.');
     }
   } catch (err) {
-    driveBadgeEl.textContent = 'Gagal muat Drive';
+    driveBadgeEl.textContent = 'Gagal';
     driveBadgeEl.className = 'badge warn';
-    setStatus(`Gagal memuat Drive: ${err.message}`, 'error');
-    await ExtLogger.error('popup', 'Gagal memuat Drive setelah simpan pengaturan', {
-      url,
-      skpFolderUrl,
-      error: err
-    });
+    setStatus(`Gagal: ${err.message}`, 'error');
+    await ExtLogger.error('popup', 'Gagal memuat Drive', { url, skpFolderUrl, error: err });
   } finally {
     setBusy(false);
     await renderLogs();
@@ -841,10 +803,9 @@ document.getElementById('resetDone').onclick = async () => {
       savedTitleMap: {}
     });
     renderList();
-    setStatus('Pilihan manual & tanda selesai berhasil direset.', 'success');
+    setStatus('Data pilihan & status direset.', 'success');
   } catch (err) {
     setStatus(`Gagal reset: ${err.message}`, 'error');
-    await ExtLogger.error('popup', 'Gagal reset data pilihan', err);
   } finally {
     await renderLogs();
   }
@@ -877,11 +838,9 @@ document.getElementById('copyLogs').onclick = async () => {
   try {
     const logs = await ExtLogger.getLogs();
     await navigator.clipboard.writeText(JSON.stringify(logs, null, 2));
-    setStatus('Log disalin ke clipboard.', 'success');
+    setStatus('Log disalin.', 'success');
   } catch (err) {
-    setStatus(`Gagal menyalin log: ${err.message}`, 'error');
-    await ExtLogger.error('popup', 'Gagal menyalin log', err);
-    await renderLogs();
+    setStatus(`Gagal salin log: ${err.message}`, 'error');
   }
 };
 
@@ -891,7 +850,7 @@ document.getElementById('clearLogs').onclick = async () => {
     await renderLogs();
     setStatus('Log dihapus.');
   } catch (err) {
-    setStatus(`Gagal menghapus log: ${err.message}`, 'error');
+    setStatus(`Gagal hapus log: ${err.message}`, 'error');
   }
 };
 
@@ -923,23 +882,16 @@ async function init() {
     if (typeof stored.autoSubmit === 'boolean') autoSubmitEl.checked = stored.autoSubmit;
 
     await Promise.all([
-      scanActiveTab().catch((err) => ExtLogger.warn('popup', 'Scan awal gagal', err)),
+      scanActiveTab().catch((err) => ExtLogger.warn('popup', 'Scan awal dilewati', err)),
       fetchDriveData().catch(async (err) => {
-        driveBadgeEl.textContent = 'Gagal muat Drive';
+        driveBadgeEl.textContent = 'Gagal';
         driveBadgeEl.className = 'badge warn';
-        setStatus(`Gagal memuat Drive: ${err.message}`, 'error');
+        setStatus(`Gagal muat Drive: ${err.message}`, 'error');
         await ExtLogger.error('popup', 'Gagal memuat Drive saat init', err);
       })
     ]);
 
     renderList();
-    if (!statusEl.textContent) {
-      if (state.tableFound) {
-        setStatus(`Siap: ${state.ekinerjaRows.length} baris Rencana Hasil Kerja terdeteksi.`);
-      } else {
-        setStatus('Buka halaman Penilaian e-Kinerja BKN lalu klik ikon ekstensi ini.');
-      }
-    }
   } finally {
     setBusy(false);
     await renderLogs();

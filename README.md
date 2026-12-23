@@ -8,14 +8,14 @@ Ekstensi browser (Manifest V3) untuk mengisi otomatis **Nama Bukti Dukung** (dia
 
 Klik link di bawah ini untuk langsung mengunduh paket ekstensi siap pakai:
 
-- **[Download `Extension_e-kinerja-v0.2.0.zip`](https://github.com/FirgiK/Extension_e-kinerja/releases/latest/download/Extension_e-kinerja-v0.2.0.zip)**
+- **[Download `Extension_e-kinerja-v0.2.1.zip`](https://github.com/FirgiK/Extension_e-kinerja/releases/latest/download/Extension_e-kinerja-v0.2.1.zip)**
 - Atau buka halaman **[Releases](https://github.com/FirgiK/Extension_e-kinerja/releases/latest)**
 
 ---
 
 ## Cara Pasang di PC Lain (Chrome / Microsoft Edge)
 
-1. Unduh file **`Extension_e-kinerja-v0.2.0.zip`** dari link di atas.
+1. Unduh file **`Extension_e-kinerja-v0.2.1.zip`** dari link di atas.
 2. Klik kanan file `.zip` tersebut -> pilih **Extract All...** (*Ekstrak Semua*) ke folder yang permanen (misalnya di `Documents\Extension_e-kinerja`).
 3. Buka browser:
    - **Google Chrome**: ketik `chrome://extensions` di bilah alamat lalu tekan Enter.
